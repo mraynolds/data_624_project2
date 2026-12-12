@@ -1,0 +1,34 @@
+col_num,column_raw,column_r,type,definition,units,group,confidence
+1,Brand Code,Brand.Code,Categorical,"Product or brand identifier (e.g., A/B/C/D). Each code likely has its own formula and targets.",—,Product,High
+2,Carb Volume,Carb.Volume,Numeric,Carbonation level: volumes of CO₂ dissolved per volume of liquid.,volumes CO₂,Product chemistry,Medium–High
+3,Fill Ounces,Fill.Ounces,Numeric,Measured fill volume per container.,fl oz,Fill/packaging,High
+4,PC Volume,PC.Volume,Numeric,"Possibly a ""pressure container"" or ""product container"" volume measurement, or headspace volume in the container.",Unknown,Fill/packaging,Low
+5,Carb Pressure,Carb.Pressure,Numeric,Pressure inside the carbonator vessel where CO₂ is dissolved into the product.,psi,Carbonation,Medium
+6,Carb Temp,Carb.Temp,Numeric,Temperature of the product or vessel during carbonation. Colder product holds more CO₂.,°F (verify),Carbonation,Medium
+7,PSC,PSC,Numeric,"Abbreviation unclear. Possibly a packaging, seal or process-sample check. It is related to PSC Fill and PSC CO2.",Unknown,Quality check,Low
+8,PSC Fill,PSC.Fill,Numeric,"The fill-related measurement from the same ""PSC"" check (e.g., fill deviation).",Unknown,Quality check,Low
+9,PSC CO2,PSC.CO2,Numeric,"The CO₂-related measurement from the same ""PSC"" check (e.g., CO₂ deviation or loss).",Unknown,Quality check,Low
+10,Mnf Flow,Mnf.Flow,Numeric,Manifold flow: flow rate of product through the filler manifold. Negative values may mean reverse flow or idle/cleaning states.,Flow rate (unknown scale),Filler,Medium
+11,Carb Pressure1,Carb.Pressure1,Numeric,"A second carbonation pressure reading, likely from another sensor or stage.",psi,Carbonation,Medium
+12,Fill Pressure,Fill.Pressure,Numeric,"Pressure in the filler during filling, used to keep CO₂ in solution.",psi,Filler,Medium–High
+13,Hyd Pressure1,Hyd.Pressure1,Numeric,Hydraulic pressure reading #1 on the filler or capper machinery.,psi,Machine hydraulics,Medium
+14,Hyd Pressure2,Hyd.Pressure2,Numeric,Hydraulic pressure reading #2.,psi,Machine hydraulics,Medium
+15,Hyd Pressure3,Hyd.Pressure3,Numeric,Hydraulic pressure reading #3.,psi,Machine hydraulics,Medium
+16,Hyd Pressure4,Hyd.Pressure4,Numeric,Hydraulic pressure reading #4.,psi,Machine hydraulics,Medium
+17,Filler Level,Filler.Level,Numeric,Measured product level in the filler bowl (reservoir). Compare with Bowl Setpoint.,Level / % (unknown),Filler,Medium–High
+18,Filler Speed,Filler.Speed,Numeric,Speed of the filling line.,Containers/min or rpm,Filler,High
+19,Temperature,Temperature,Numeric,"Product or ambient temperature. Unlike Carb Temp, the measurement point is not named.",°F (verify),Environment/product,Medium
+20,Usage cont,Usage.cont,Numeric,"Possibly a ""usage controller"" reading, such as the consumption of a utility (CO₂, syrup, water).",Unknown (%?),Process control,Low
+21,Carb Flow,Carb.Flow,Numeric,Flow rate of CO₂ into the carbonator.,Flow rate (unknown scale),Carbonation,Medium
+22,Density,Density,Numeric,Density or specific gravity of the product. Rises with dissolved sugar.,g/mL or SG (verify),Product chemistry,Medium–High
+23,MFR,MFR,Numeric,"Probably a mass flow rate from a flow meter, perhaps for syrup or product.",Flow rate (unknown),Process flow,Medium
+24,Balling,Balling,Numeric,"Degrees Balling: sugar or dissolved-solids content, similar to °Brix.",°Balling,Product chemistry,High (concept)
+25,Pressure Vacuum,Pressure.Vacuum,Numeric,"Vacuum pressure in the filler, e.g., from evacuating air in containers before filling. Usually negative.",psi / inHg (verify),Filler,Medium
+26,PH,PH,Numeric,Acidity of the finished product. **Typical modeling target.**,pH units (0–14),Product chemistry,High
+27,Oxygen Filler,Oxygen.Filler,Numeric,Dissolved or headspace oxygen measured at the filler. High oxygen hurts shelf life and flavor.,ppm or % (verify),Quality,Medium–High
+28,Bowl Setpoint,Bowl.Setpoint,Numeric,Target level for the filler bowl (operator/controller setting). Compare with Filler Level.,Same as Filler Level,Setpoint,High
+29,Pressure Setpoint,Pressure.Setpoint,Numeric,Target filler pressure (operator/controller setting). Compare with Fill Pressure.,psi,Setpoint,High
+30,Air Pressurer,Air.Pressurer,Numeric,"Compressed-air pressure supplying the line's pneumatics. The name has a typo (""Pressurer"").",psi,Utilities,Medium
+31,Alch Rel,Alch.Rel,Numeric,"Probably a relative alcohol reading, i.e., a lab or in-line alcohol measurement relative to a standard. Often clusters by brand.",Relative / % (verify),Product chemistry,Low–Medium
+32,Carb Rel,Carb.Rel,Numeric,"Probably a relative carbonation reading, i.e., a carbonation measurement relative to a standard.",Relative (verify),Product chemistry,Low–Medium
+33,Balling Lvl,Balling.Lvl,Numeric,"Balling (sugar) level, likely measured at a different point than ""Balling"" or set as a target.",°Balling,Product chemistry,Medium

@@ -1,0 +1,324 @@
+---
+title: "data_624_project2"
+author: "Maxfield Raynolds"
+date: "`r Sys.Date()`"
+output: html_document
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+library(tidyverse)
+library(caret)
+library(readxl)
+library(janitor)
+library(corrr)
+```
+
+## Import Data
+
+```{r}
+data <- read_excel("data624_project2_trainingdata.xlsx") |> clean_names()
+eval <- read_excel("data624_project2_testdata.xlsx") |> clean_names()
+```
+
+## Exploratory Data Analysis
+
+A glimpse at the data.
+
+```{r}
+glimpse(data)
+```
+With the exception of the Brand Code, all of the data is non-integer numerical with some presence of missing values.
+ 
+#### Missing values
+
+Below is a list of the count of missing values in each column.
+
+```{r}
+data |> summarise(across(everything(), \(x) sum(is.na(x)))) |> 
+  pivot_longer(everything(), names_to = "column", values_to = "na_count")
+```
+
+The data contains a varying amount of missing values for the features which will need to be handled during modelling. The highest quantity of missing values is for "Brand Code".
+
+```{r}
+data |> count(brand_code, sort = TRUE)
+```
+The Brand Code includes four identified brands and 120 unlabelled values. For analysis the NA values will be converted to "unknown". Then do the same for the evaluation set.
+
+```{r}
+data <- data |> 
+  mutate(brand_code = replace_na(brand_code, "unknown"))
+
+eval <- eval |> 
+  mutate(brand_code = replace_na(brand_code, "unknown"))
+```
+
+```{r}
+data |>  group_by(brand_code) |> 
+  summarise(across(everything(), ~ sum(is.na(.)))) |> 
+  column_to_rownames(var = "brand_code") |> 
+  t() |> as.data.frame() |> head()
+```
+
+The unknown values are distributed across all brand codes.
+
+#### Correlation
+
+Graphing the Spearman correlation matrix below.
+
+```{r}
+library(corrplot)
+num <- data |> select(where(is.numeric))
+M <- cor(num, method = "spearman", use = "pairwise.complete.obs")
+
+corrplot(M, method = "color", type = "upper", order = "hclust",
+         tl.cex = 0.6, tl.col = "black", diag = FALSE)
+```
+
+
+Below the correlation values are plotted for all features against pH.
+
+```{r}
+library(ggplot2)
+ph_cor <- sort(M[, "ph"][-which(colnames(M) == "ph")])
+ggplot(data.frame(var = names(ph_cor), r = ph_cor),
+       aes(x = reorder(var, r), y = r)) +
+  geom_col() + coord_flip() +
+  labs(x = NULL, y = "Correlation with PH")
+```
+The table below shows the highest correlation values and the correlated pairs. They may be a concern in some models due to correlation or co-linearity.
+
+```{r}
+M2 <- M; M2[lower.tri(M2, diag = TRUE)] <- NA
+pairs <- as.data.frame(as.table(M2))
+pairs <- pairs[!is.na(pairs$Freq) & abs(pairs$Freq) > 0.7, ]
+pairs[order(-abs(pairs$Freq)), ]
+```
+
+The average of pH across all brand codes.
+
+```{r}
+data |> group_by(brand_code) |> summarise(avg_ph = mean(ph, na.rm = TRUE))
+```
+
+All feature are plotted aginst pH below.
+
+```{r, fig.width = 10, fig.height = 16, message = FALSE, warning = FALSE}
+ph_limits <- quantile(data$ph, c(0.01, 0.99), na.rm = TRUE)
+
+data |> 
+  select(where(is.numeric)) |> 
+  filter(!is.na(ph)) |> 
+  pivot_longer(cols = -ph, names_to = "feature", values_to = "value") |> 
+  ggplot(aes(x = value, y = ph)) +
+  geom_point(alpha = 0.1, size = 0.6) +
+  geom_smooth(method = "loess", se = TRUE, color = "blue") +
+  facet_wrap(~ feature, scales = "free_x", ncol = 4) +
+  coord_cartesian(ylim = ph_limits) +
+  theme_minimal(base_size = 10) +
+  theme(strip.text = element_text(face = "bold"),
+        axis.text.x = element_text(size = 7)) +
+  labs(title = "Features vs. pH with LOESS Smoothing",
+       x = "Feature Value", y = "pH")
+```
+Create two polynomial features based on their plots.
+
+```{r}
+data <- data |> 
+  mutate(pressure_vacuum_squared = pressure_vacuum * pressure_vacuum,
+         usage_cont_threshold = (pmax(usage_cont - 22, 0))
+  )
+```
+
+
+
+### Modelling
+
+#### Setup for models
+
+```{r}
+data_clean <- data |> drop_na(ph)
+
+set.seed(1234)
+
+trainIndex <- createDataPartition(
+  y = data_clean$ph,
+  p = 0.8,
+  list = FALSE,
+  times = 1
+)
+
+trainData <- data_clean[trainIndex, ]
+holdoutData <- data_clean[-trainIndex, ]
+
+folds <- createFolds(
+  y = trainData$ph,
+  k = 10,
+  returnTrain = TRUE
+)
+
+ctrl <- trainControl(
+  method = "cv",
+  index = folds,
+  allowParallel = FALSE,
+  savePredictions = "final"
+)
+```
+ 
+ 
+ Model preprocessing decisions.
+ 
+```{r}
+models_df <- data.frame(
+  model = c("OLS", "PLS", "ridge", "KNN", "SVM", "MARS", "random forest", "gradient boosting", "cubist", "neural network"),
+  imputation = c("yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes"),
+  remove_near_constant = c("yes", "yes", "yes", "yes", "yes", "yes", "no", "no", "yes", "yes"),
+  transforms_for_skewed = c("yes", "yes", "yes", "yes", "yes", "no", "no", "no", "yes", "yes"),
+  scaling = c("yes", "yes", "yes", "yes", "yes", "no", "no", "no", "yes", "yes"),
+  correlation_filtering = c("yes", "no", "no", "no", "no", "no", "no", "no", "no", "yes"),
+  dimension_reduction = c("no", "no", "no", "no", "no", "no", "no", "no", "no", "no")
+)
+
+models_df
+```
+
+```{r}
+ols_nn_preprocess <- c("nzv", "YeoJohnson", "center", "scale", "knnImpute", "corr")
+
+pls_ridge_knn_svm_cubist_preprocess <- c("nzv", "YeoJohnson", "center", "scale", "knnImpute")
+
+mars_randomforest_gradientboost <- c("knnImpute")
+```
+
+### OLS
+
+```{r}
+set.seed(1234)
+fit_ols <- train(
+  ph ~ ., data = trainData,
+  method = "lm",
+  preProcess = ols_nn_preprocess,
+  trControl = ctrl,
+  na.action = na.pass
+)
+```
+
+### PLS
+
+```{r}
+set.seed(1234)
+fit_pls <- train(
+  ph ~ ., data = trainData,
+  method = "pls",
+  preProcess = pls_ridge_knn_svm_cubist_preprocess,
+  trControl = ctrl,
+  na.action = na.pass
+)
+```
+
+
+### Ridge
+
+```{r}
+set.seed(1234)
+fit_ridge <- train(
+  ph ~ ., data = trainData,
+  method = "ridge",
+  preProcess = pls_ridge_knn_svm_cubist_preprocess,
+  trControl = ctrl,
+  na.action = na.pass
+)
+```
+
+### KNN
+
+```{r}
+set.seed(1234)
+fit_knn <- train(
+  ph ~ ., data = trainData,
+  method = "knn",
+  preProcess = pls_ridge_knn_svm_cubist_preprocess,
+  trControl = ctrl,
+  na.action = na.pass
+)
+```
+
+### SVM
+
+```{r}
+set.seed(1234)
+fit_svm <- train(
+  ph ~ ., data = trainData,
+  method = "svmRadial",
+  preProcess = pls_ridge_knn_svm_cubist_preprocess,
+  trControl = ctrl,
+  na.action = na.pass
+)
+```
+
+### MARS
+
+```{r}
+set.seed(1234)
+fit_mars <- train(
+  ph ~ ., data = trainData,
+  method = "earth",
+  preProcess = mars_randomforest_gradientboost,
+  trControl = ctrl,
+  na.action = na.pass
+)
+```
+
+### Random Forest
+
+```{r}
+set.seed(1234)
+fit_rf <- train(
+  ph ~ ., data = trainData,
+  method = "rf",
+  preProcess = mars_randomforest_gradientboost,
+  trControl = ctrl,
+  na.action = na.pass
+)
+```
+
+### Gradient Boost
+
+```{r}
+set.seed(1234)
+fit_gb <- train(
+  ph ~ ., data = trainData,
+  method = "gbm",
+  preProcess = mars_randomforest_gradientboost,
+  trControl = ctrl,
+  na.action = na.pass
+)
+```
+
+### Cubist
+
+```{r}
+set.seed(1234)
+fit_cubist <- train(
+  ph ~ ., data = trainData,
+  method = "cubist",
+  preProcess = pls_ridge_knn_svm_cubist_preprocess,
+  trControl = ctrl,
+  na.action = na.pass
+)
+```
+
+### Neural Network
+
+```{r}
+set.seed(1234)
+fit_nn <- train(
+  ph ~ ., data = trainData,
+  method = "nnet",
+  preProcess = ols_nn_preprocess,
+  trControl = ctrl,
+  na.action = na.pass
+)
+```
+
