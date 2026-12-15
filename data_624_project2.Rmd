@@ -1,8 +1,12 @@
 ---
-title: "data_624_project2"
-author: "Maxfield Raynolds"
+title: "data_624_project2: technical report"
+author: "Will Forero, Long Lin, Maxfield Raynolds"
 date: "`r Sys.Date()`"
-output: html_document
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
 ---
 
 ```{r setup, include=FALSE}
@@ -11,10 +15,31 @@ library(tidyverse)
 library(caret)
 library(readxl)
 library(janitor)
-library(corrr)
+library(corrplot)
+library(writexl)
+dir.create("models", showWarnings = FALSE)
+
+# libraries for the MARS model
+library(earth)
+library(Formula)
+library(plotmo)
+library(plotrix)
+
+# control refitting models
+refit_models <- FALSE
 ```
 
+## Introduction
+
+New regulations are requiring a better understanding of our current manufacturing process, predictive factors, and a predictive model for pH. The goal of this analysis will be to identify the factors relevant to pH and determine the best predictive model for predicting pH. In order to accomplish this a recent historic dataset was analyzed and modeled from. The dataset contains 2,571 observations of 32 predictor features plus the target feature: pH. This dataset was explored, analyzed, and modeled to determine the best predictive model, and that model was applied to another dataset that did not contain pH values.
+
+The dataset was delivered without definitions for the features. The column meanings were inferred.
+
+
+
 ## Import Data
+
+The dataset is imported as "data", along with the dataset that will be used to predict pH from the final model, imported as "eval"
 
 ```{r}
 data <- read_excel("data624_project2_trainingdata.xlsx") |> clean_names()
@@ -29,30 +54,75 @@ A glimpse at the data.
 glimpse(data)
 ```
 With the exception of the Brand Code, all of the data is non-integer numerical with some presence of missing values.
+
+The table below summarizes the data.
+
+```{r}
+skimr::skim(data)
+```
+
+### The target feature: pH
+
+```{r}
+ph_vals <- data |> filter(!is.na(ph))
+ph_mean <- mean(ph_vals$ph)
+ph_sd   <- sd(ph_vals$ph)
+
+p <- ggplot(ph_vals, aes(x = ph)) +
+  geom_histogram(binwidth = 0.05, fill = "#3B7EA1", color = "white", alpha = 0.9) +
+  geom_vline(xintercept = ph_mean, linetype = "dashed", color = "#C0392B", linewidth = 0.8) +
+  annotate("text", x = ph_mean, y = Inf, label = paste("Mean =", round(ph_mean, 2)),
+           vjust = 1.5, hjust = -0.1, color = "#C0392B", size = 3.5) +
+  labs(
+    title = "Distribution of pH Values",
+    subtitle = paste0("n = ", nrow(ph_vals),
+                      "  |  mean = ", round(ph_mean, 2),
+                      "  |  SD = ", round(ph_sd, 2)),
+    x = "pH",
+    y = "Count"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    plot.subtitle = element_text(color = "grey40"),
+    panel.grid.minor = element_blank()
+  )
+
+p
+```
+Here we see a histogram of the pH values in the dataset. The feature has a mean of 8.55 with most values between 8.0 and just below 9.0. It approaches normal with a slight left skew. 
  
-#### Missing values
+### Missing values
 
 Below is a list of the count of missing values in each column.
 
 ```{r}
 data |> summarise(across(everything(), \(x) sum(is.na(x)))) |> 
-  pivot_longer(everything(), names_to = "column", values_to = "na_count")
+  pivot_longer(everything(), names_to = "column", values_to = "na_count") |> 
+  arrange(desc(na_count))
 ```
 
-The data contains a varying amount of missing values for the features which will need to be handled during modelling. The highest quantity of missing values is for "Brand Code".
+The data contains a varying amount of missing values for the features which will need to be handled during modelling. The highest quantity of missing values is for "mfr", which we have inferred as mass flow rate.
 
 ```{r}
 data |> count(brand_code, sort = TRUE)
 ```
-The Brand Code includes four identified brands and 120 unlabelled values. For analysis the NA values will be converted to "unknown". Then do the same for the evaluation set.
+The Brand Code includes four identified brands and 120 unlabelled values. For analysis the NA values will be converted to "unknown". Then do the same for the evaluation set. The brand_code is then factorized.
 
 ```{r}
 data <- data |> 
-  mutate(brand_code = replace_na(brand_code, "unknown"))
+  mutate(brand_code = replace_na(brand_code, "unknown"),
+         brand_code = factor(brand_code))
 
+# additional features are added to data later based on EDA, here they are added now for sake of preventing confusion later on.
 eval <- eval |> 
-  mutate(brand_code = replace_na(brand_code, "unknown"))
+  mutate(brand_code = replace_na(brand_code, "unknown"),
+         brand_code = factor(brand_code, levels = levels(data$brand_code))) |>
+  mutate(pressure_vacuum_squared = pressure_vacuum * pressure_vacuum,
+         usage_cont_threshold = (pmax(usage_cont - 22, 0))
+  )
 ```
+
 
 ```{r}
 data |>  group_by(brand_code) |> 
@@ -63,30 +133,84 @@ data |>  group_by(brand_code) |>
 
 The unknown values are distributed across all brand codes.
 
-#### Correlation
+### Feature Histograms
+
+All features are shown as histograms below. Many show a range of values or have indications of multiple operating states or potential placeholder values that is indicative of an operating mode, such as mnf_flow's -100 value.
+
+```{r, fig.width = 10, fig.height = 14}
+data |> 
+  select(where(is.numeric)) |> 
+  pivot_longer(everything(), names_to = "feature", values_to = "value") |> 
+  filter(!is.na(value)) |> 
+  ggplot(aes(value)) +
+  geom_histogram(bins = 30, fill = "#3B7EA1", color = "white", alpha = 0.9) +
+  facet_wrap(~ feature, scales = "free", ncol = 4) +
+  labs(
+    title = "Distribution of Each Numeric Variable",
+    subtitle = "30 bins per panel | Axes scaled independently",
+    x = "Value", y = "Count"
+  ) +
+  theme_minimal(base_size = 10) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(color = "grey40"),
+    strip.text = element_text(face = "bold", size = 9),
+    strip.background = element_rect(fill = "grey93", color = NA),
+    axis.text = element_text(size = 7),
+    panel.grid.minor = element_blank()
+  )
+```
+
+
+
+
+### Correlation
 
 Graphing the Spearman correlation matrix below.
 
 ```{r}
-library(corrplot)
 num <- data |> select(where(is.numeric))
 M <- cor(num, method = "spearman", use = "pairwise.complete.obs")
 
 corrplot(M, method = "color", type = "upper", order = "hclust",
          tl.cex = 0.6, tl.col = "black", diag = FALSE)
 ```
-
+Inspecting the Spearman correlation matrix shows highly positively correlated clusters that include the group of alch_rel, balling_lvl, density, balling, carb_volume, and carb_rel, and another group of the hydraulic pressure features. Highly negatively correlated clusters include mnf_flow, pH, filler_level, and hyd_pressure features.
 
 Below the correlation values are plotted for all features against pH.
 
 ```{r}
-library(ggplot2)
 ph_cor <- sort(M[, "ph"][-which(colnames(M) == "ph")])
-ggplot(data.frame(var = names(ph_cor), r = ph_cor),
-       aes(x = reorder(var, r), y = r)) +
-  geom_col() + coord_flip() +
-  labs(x = NULL, y = "Correlation with PH")
+
+cor_df <- tibble(var = names(ph_cor), r = ph_cor) |> 
+  mutate(direction = if_else(r > 0, "Positive", "Negative"))
+
+ggplot(cor_df, aes(x = reorder(var, r), y = r, fill = direction)) +
+  geom_col(width = 0.75) +
+  geom_hline(yintercept = 0, color = "grey30", linewidth = 0.4) +
+  geom_text(aes(label = sprintf("%.2f", r),
+                hjust = if_else(r > 0, -0.15, 1.15)),
+            size = 3, color = "grey25") +
+  scale_fill_manual(values = c(Positive = "#3B7EA1", Negative = "#C0392B")) +
+  scale_y_continuous(expand = expansion(mult = 0.15)) +
+  coord_flip() +
+  labs(
+    title = "Correlation of Each Feature with pH",
+    subtitle = "Spearman rank correlation, pairwise complete observations",
+    x = NULL,
+    y = "Correlation with pH",
+    fill = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    plot.subtitle = element_text(color = "grey40"),
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = "top"
+  )
 ```
+
 The table below shows the highest correlation values and the correlated pairs. They may be a concern in some models due to correlation or co-linearity.
 
 ```{r}
@@ -95,14 +219,15 @@ pairs <- as.data.frame(as.table(M2))
 pairs <- pairs[!is.na(pairs$Freq) & abs(pairs$Freq) > 0.7, ]
 pairs[order(-abs(pairs$Freq)), ]
 ```
+These highly correlated variables include near copies for density and balling, with the remaining 11 pairs all being very highly correlated. 
 
-The average of pH across all brand codes.
+The average of pH across all brand codes is shown below.
 
 ```{r}
 data |> group_by(brand_code) |> summarise(avg_ph = mean(ph, na.rm = TRUE))
 ```
 
-All feature are plotted aginst pH below.
+All features are plotted against pH below.
 
 ```{r, fig.width = 10, fig.height = 16, message = FALSE, warning = FALSE}
 ph_limits <- quantile(data$ph, c(0.01, 0.99), na.rm = TRUE)
@@ -112,17 +237,29 @@ data |>
   filter(!is.na(ph)) |> 
   pivot_longer(cols = -ph, names_to = "feature", values_to = "value") |> 
   ggplot(aes(x = value, y = ph)) +
-  geom_point(alpha = 0.1, size = 0.6) +
-  geom_smooth(method = "loess", se = TRUE, color = "blue") +
+  geom_point(alpha = 0.08, size = 0.6, color = "#3B7EA1") +
+  geom_smooth(method = "loess", se = TRUE, color = "#C0392B",
+              fill = "#C0392B", alpha = 0.15, linewidth = 0.8) +
   facet_wrap(~ feature, scales = "free_x", ncol = 4) +
   coord_cartesian(ylim = ph_limits) +
+  labs(
+    title = "Each Feature vs. pH",
+    subtitle = "Points: individual production runs | Red line: LOESS trend with 95% confidence band | y-axis limited to the 1st–99th percentile of pH",
+    x = "Feature value",
+    y = "pH"
+  ) +
   theme_minimal(base_size = 10) +
-  theme(strip.text = element_text(face = "bold"),
-        axis.text.x = element_text(size = 7)) +
-  labs(title = "Features vs. pH with LOESS Smoothing",
-       x = "Feature Value", y = "pH")
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(color = "grey40", size = 9),
+    strip.text = element_text(face = "bold", size = 9),
+    strip.background = element_rect(fill = "grey93", color = NA),
+    axis.text.x = element_text(size = 7),
+    panel.grid.minor = element_blank(),
+    panel.spacing = unit(0.8, "lines")
+  )
 ```
-Create two polynomial features based on their plots.
+Inspecting the features plotted against pH, there are two places where creating a polynomial feature may be useful. pressure_vacuum shows a curvature that may indicate that squaring the value may be beneficial as an engineered feature, and usage_cont drops sharply at 22, so a threshold value was calculated as an engineered feature.
 
 ```{r}
 data <- data |> 
@@ -132,10 +269,14 @@ data <- data |>
 ```
 
 
+## Modelling
 
-### Modelling
+### Setup
 
-#### Setup for models
+The setup for the models is prepared below and includes:
+
+- an 80/20 split of the data: 80% for training and 20% for validation
+- 10-fold cross validation with fixed folds to ensure models are trained on the same data. 
 
 ```{r}
 data_clean <- data |> drop_na(ph)
@@ -152,6 +293,9 @@ trainIndex <- createDataPartition(
 trainData <- data_clean[trainIndex, ]
 holdoutData <- data_clean[-trainIndex, ]
 
+holdoutDataPh <- holdoutData$ph
+holdoutDataTest <- holdoutData |> select(-ph)
+
 folds <- createFolds(
   y = trainData$ph,
   k = 10,
@@ -167,21 +311,23 @@ ctrl <- trainControl(
 ```
  
  
- Model preprocessing decisions.
+Below, a table is created to determine which models will get which forms of preprocessing.
  
 ```{r}
 models_df <- data.frame(
   model = c("OLS", "PLS", "ridge", "KNN", "SVM", "MARS", "random forest", "gradient boosting", "cubist", "neural network"),
   imputation = c("yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes"),
-  remove_near_constant = c("yes", "yes", "yes", "yes", "yes", "yes", "no", "no", "yes", "yes"),
+  remove_near_constant = c("yes", "yes", "yes", "yes", "yes", "no", "no", "no", "yes", "yes"),
   transforms_for_skewed = c("yes", "yes", "yes", "yes", "yes", "no", "no", "no", "yes", "yes"),
-  scaling = c("yes", "yes", "yes", "yes", "yes", "no", "no", "no", "yes", "yes"),
+  scaling = c("yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes", "yes"),
   correlation_filtering = c("yes", "no", "no", "no", "no", "no", "no", "no", "no", "yes"),
   dimension_reduction = c("no", "no", "no", "no", "no", "no", "no", "no", "no", "no")
 )
 
 models_df
 ```
+
+Here, based on the table above, three preprocessing setups are created so that each model receives the appropriate preprocessing steps.
 
 ```{r}
 ols_nn_preprocess <- c("nzv", "YeoJohnson", "center", "scale", "knnImpute", "corr")
@@ -191,134 +337,605 @@ pls_ridge_knn_svm_cubist_preprocess <- c("nzv", "YeoJohnson", "center", "scale",
 mars_randomforest_gradientboost <- c("knnImpute")
 ```
 
+
+The following code fits all the potential models.
+
 ### OLS
 
 ```{r}
-set.seed(1234)
-fit_ols <- train(
-  ph ~ ., data = trainData,
-  method = "lm",
-  preProcess = ols_nn_preprocess,
-  trControl = ctrl,
-  na.action = na.pass
-)
+if (!refit_models && file.exists("models/fit_ols.rds")) {
+  fit_ols <- readRDS("models/fit_ols.rds")
+} else {
+  set.seed(1234)
+  
+  fit_ols <- train(
+    ph ~ ., data = trainData,
+    method = "lm",
+    preProcess = ols_nn_preprocess,
+    trControl = ctrl,
+    na.action = na.pass
+  )
+  saveRDS(fit_ols, "models/fit_ols.rds")
+}
+
+fit_ols
 ```
 
 ### PLS
 
 ```{r}
-set.seed(1234)
-fit_pls <- train(
-  ph ~ ., data = trainData,
-  method = "pls",
-  preProcess = pls_ridge_knn_svm_cubist_preprocess,
-  trControl = ctrl,
-  na.action = na.pass
-)
+if (!refit_models && file.exists("models/fit_pls.rds")) {
+  fit_pls <- readRDS("models/fit_pls.rds")
+} else {
+  set.seed(1234)
+  fit_pls <- train(
+    ph ~ ., data = trainData,
+    method = "pls",
+    preProcess = pls_ridge_knn_svm_cubist_preprocess,
+    trControl = ctrl,
+    na.action = na.pass,
+    tuneLength = 20
+  )
+  saveRDS(fit_pls, "models/fit_pls.rds")
+}
+  
+fit_pls
+plot(fit_pls)
 ```
 
 
 ### Ridge
 
 ```{r}
-set.seed(1234)
-fit_ridge <- train(
-  ph ~ ., data = trainData,
-  method = "ridge",
-  preProcess = pls_ridge_knn_svm_cubist_preprocess,
-  trControl = ctrl,
-  na.action = na.pass
-)
+if (!refit_models && file.exists("models/fit_ridge.rds")) {
+  fit_ridge <- readRDS("models/fit_ridge.rds")
+} else {
+  set.seed(1234)
+  fit_ridge <- train(
+    ph ~ ., data = trainData,
+    method = "ridge",
+    preProcess = pls_ridge_knn_svm_cubist_preprocess,
+    trControl = ctrl,
+    na.action = na.pass,
+    tuneLength = 10
+  )
+  saveRDS(fit_ridge, "models/fit_ridge.rds")
+}
+  
+fit_ridge
+plot(fit_ridge)
 ```
 
 ### KNN
 
 ```{r}
-set.seed(1234)
-fit_knn <- train(
-  ph ~ ., data = trainData,
-  method = "knn",
-  preProcess = pls_ridge_knn_svm_cubist_preprocess,
-  trControl = ctrl,
-  na.action = na.pass
-)
+if (!refit_models && file.exists("models/fit_knn.rds")) {
+  fit_knn <- readRDS("models/fit_knn.rds")
+} else {
+  set.seed(1234)
+  fit_knn <- train(
+    ph ~ ., data = trainData,
+    method = "knn",
+    preProcess = pls_ridge_knn_svm_cubist_preprocess,
+    trControl = ctrl,
+    na.action = na.pass,
+    tuneGrid = data.frame(k = seq(3, 25, 2))
+  )
+  saveRDS(fit_knn, "models/fit_knn.rds")
+}
+  
+fit_knn
+plot(fit_knn)
 ```
 
 ### SVM
 
 ```{r}
-set.seed(1234)
-fit_svm <- train(
-  ph ~ ., data = trainData,
-  method = "svmRadial",
-  preProcess = pls_ridge_knn_svm_cubist_preprocess,
-  trControl = ctrl,
-  na.action = na.pass
-)
+if (!refit_models && file.exists("models/fit_svm.rds")) {
+  fit_svm <- readRDS("models/fit_svm.rds")
+} else {
+  set.seed(1234)
+  fit_svm <- train(
+    ph ~ ., data = trainData,
+    method = "svmRadial",
+    preProcess = pls_ridge_knn_svm_cubist_preprocess,
+    trControl = ctrl,
+    na.action = na.pass,
+    tuneLength = 10
+  )
+  saveRDS(fit_svm, "models/fit_svm.rds")
+}
+
+fit_svm
+plot(fit_svm)
 ```
 
 ### MARS
 
 ```{r}
-set.seed(1234)
-fit_mars <- train(
-  ph ~ ., data = trainData,
-  method = "earth",
-  preProcess = mars_randomforest_gradientboost,
-  trControl = ctrl,
-  na.action = na.pass
-)
+if (!refit_models && file.exists("models/fit_mars.rds")) {
+  fit_mars <- readRDS("models/fit_mars.rds")
+} else {
+  set.seed(1234)
+  fit_mars <- train(
+    ph ~ ., data = trainData,
+    method = "earth",
+    preProcess = mars_randomforest_gradientboost,
+    trControl = ctrl,
+    na.action = na.pass,
+    tuneGrid = expand.grid(degree = 1:2, nprune = seq(5, 40, 5))
+  )
+  saveRDS(fit_mars, "models/fit_mars.rds")
+}
+
+fit_mars
+plot(fit_mars)
 ```
 
 ### Random Forest
 
 ```{r}
-set.seed(1234)
-fit_rf <- train(
-  ph ~ ., data = trainData,
-  method = "rf",
-  preProcess = mars_randomforest_gradientboost,
-  trControl = ctrl,
-  na.action = na.pass
-)
+if (!refit_models && file.exists("models/fit_rf.rds")) {
+  fit_rf <- readRDS("models/fit_rf.rds")
+} else {
+  set.seed(1234)
+  fit_rf <- train(
+    ph ~ ., data = trainData,
+    method = "rf",
+    preProcess = mars_randomforest_gradientboost,
+    trControl = ctrl,
+    na.action = na.pass,
+    tuneLength = 5,
+    importance = TRUE
+  )
+  saveRDS(fit_rf, "models/fit_rf.rds")
+}
+
+fit_rf
+plot(fit_rf)
 ```
 
 ### Gradient Boost
 
 ```{r}
-set.seed(1234)
-fit_gb <- train(
-  ph ~ ., data = trainData,
-  method = "gbm",
-  preProcess = mars_randomforest_gradientboost,
-  trControl = ctrl,
-  na.action = na.pass
-)
+if (!refit_models && file.exists("models/fit_gb.rds")) {
+  fit_gb <- readRDS("models/fit_gb.rds")
+} else {
+  set.seed(1234)
+  fit_gb <- train(
+    ph ~ ., data = trainData,
+    method = "gbm",
+    preProcess = mars_randomforest_gradientboost,
+    trControl = ctrl,
+    na.action = na.pass,
+    verbose = FALSE,
+    tuneGrid = expand.grid(n.trees = c(100, 500, 1000), 
+                           interaction.depth = c(3, 5, 7), 
+                           shrinkage = c(0.01, 0.1), n.minobsinnode = 10)
+  )
+  saveRDS(fit_gb, "models/fit_gb.rds")
+}
+
+fit_gb
+plot(fit_gb)
 ```
 
 ### Cubist
 
 ```{r}
-set.seed(1234)
-fit_cubist <- train(
-  ph ~ ., data = trainData,
-  method = "cubist",
-  preProcess = pls_ridge_knn_svm_cubist_preprocess,
-  trControl = ctrl,
-  na.action = na.pass
-)
+if (!refit_models && file.exists("models/fit_cubist.rds")) {
+  fit_cubist <- readRDS("models/fit_cubist.rds")
+} else {
+  set.seed(1234)
+  fit_cubist <- train(
+    ph ~ ., data = trainData,
+    method = "cubist",
+    preProcess = pls_ridge_knn_svm_cubist_preprocess,
+    trControl = ctrl,
+    na.action = na.pass,
+    tuneGrid = expand.grid(committees = c(1, 10, 50, 100), 
+                           neighbors = c(0, 5, 9))
+  )
+  saveRDS(fit_cubist, "models/fit_cubist.rds")
+}
+
+fit_cubist
+plot(fit_cubist)
 ```
 
 ### Neural Network
 
 ```{r}
-set.seed(1234)
-fit_nn <- train(
-  ph ~ ., data = trainData,
-  method = "nnet",
-  preProcess = ols_nn_preprocess,
-  trControl = ctrl,
-  na.action = na.pass
+if (!refit_models && file.exists("models/fit_nn.rds")) {
+  fit_nn <- readRDS("models/fit_nn.rds")
+} else { 
+  set.seed(1234)
+  fit_nn <- train(
+    ph ~ ., data = trainData,
+    method = "nnet",
+    preProcess = ols_nn_preprocess,
+    trControl = ctrl,
+    na.action = na.pass,
+    linout = TRUE,
+    trace = FALSE,
+    tuneGrid = expand.grid(size = 1:10, decay = c(0, 0.01, 0.1)),
+    MaxNWts = 5000
+  )
+  saveRDS(fit_nn, "models/fit_nn.rds")
+}
+
+fit_nn
+plot(fit_nn)
+```
+
+
+### Model comparison
+
+Below the model fit results are compared graphically by RMSE.
+
+```{r}
+model_list <- list(
+  OLS = fit_ols,
+  PLS = fit_pls,
+  RIDGE = fit_ridge,
+  KNN = fit_knn,
+  SVM = fit_svm,
+  MARS = fit_mars,
+  "Random Forest" = fit_rf,
+  "Gradient Boost" = fit_gb,
+  Cubist = fit_cubist,
+  "Neural Network" = fit_nn
 )
+
+cv_results <- resamples(model_list)
+summary(cv_results)
+bwplot(cv_results, metric = "RMSE")
+```
+Based on cross-validated RMSE, Cubist and random forest had the lowest error, with Cubist slightly better.
+
+With the models fit, the table below compares the models, their best tuning settings, and the resulting RMSE, R^2, and MAE values. The table is sorted by RMSE, ascending.
+
+```{r}
+format_tune <- function(fit) {
+  bt <- fit$bestTune
+  paste(names(bt), signif(unlist(bt), 3), sep = " = ", collapse = ", ")
+}
+
+model_summary <- imap_dfr(model_list, \(fit, name) {
+  perf <- getTrainPerf(fit)
+  tibble(
+    Model        = name,
+    `Best tuning` = format_tune(fit),
+    RMSE         = perf$TrainRMSE,
+    `R²`         = perf$TrainRsquared,
+    MAE          = perf$TrainMAE
+  )
+}) |> 
+  arrange(RMSE) |> 
+  mutate(`Best tuning` = if_else(Model == "OLS", "none (no tuning parameters)", `Best tuning`))
+
+knitr::kable(
+  model_summary,
+  digits = 3,
+  caption = "Cross-validated performance of all models at their best tuning values (10-fold CV, training data), sorted by RMSE"
+)
+```
+
+The code below compares all models, showing both the difference between the metrics values and producing a p-value to see if the results are significantly different.
+
+```{r}
+summary(diff(cv_results))
+```
+
+Based on RMSE, there is not a statistically significant difference in results between Cubist and Random Forest, and both of those are statistically significantly different from all other models. 
+
+The next best group of models: gradient boosting, SVM, and KNN. SVM is not significantly different from either, but gradient boosting is significantly better than KNN.
+
+The linear-style models trail behind all others: OLS, PLS, and ridge sit at the bottom with only small difference among them. Interestingly, the neural network and MARS model did only a little better than the linear model.
+
+
+### Feature importance
+
+For the two best performing models under these parameters, what were the most important features related to pH?
+
+```{r}
+imp_cubist <- varImp(fit_cubist)
+imp_rf     <- varImp(fit_rf)
+
+plot(imp_cubist, top = 15, main = "Cubist")
+plot(imp_rf,     top = 15, main = "Random forest")
+```
+In Cubist, the best performing model with these parameters based on RMSE, the mnf_flow (likely the flow rate through the filler manifold) is the most important non-engineered feature, followed by balling_lvl, alch_rel, pressure_vacuum_squared (engineered), balling, and density. It is important to note that correlation between balling and balling_lvl, and pressure_vacuum_squared and pressure vacuum likely conceal some of level of their importance, spreading it across the features.
+
+Random Forest also features mnf_flow as the most important feature. After that the next most important features vary from the Cubist model: brand_codeC (the brand code "C"), air_pressurer, oxygen_filler, and balling_lvl all make up the rest of the top five most important features.
+
+
+### Holdout Evaluation
+
+Below the selected models: Cubist and Random Forest are evaluated on new data using the validation set of held-out data.
+
+```{r}
+cubist_predict <- predict(fit_cubist, newdata = holdoutDataTest, na.action = na.pass)
+
+cubist_results <- postResample(pred = cubist_predict, obs = holdoutDataPh)
+
+cubist_results
+```
+
+```{r}
+rf_predict <- predict(fit_rf, newdata = holdoutDataTest, na.action = na.pass)
+
+rf_results <- postResample(pred = rf_predict, obs = holdoutDataPh)
+
+rf_results
+```
+
+
+```{r}
+cv_rmse <- function(fit) min(fit$results$RMSE)
+
+holdout_summary <- tibble(
+  Model          = c("Cubist", "Random Forest", "Baseline (predict mean)"),
+  CV_RMSE        = c(cv_rmse(fit_cubist), cv_rmse(fit_rf), NA),
+  Holdout_RMSE   = c(cubist_results["RMSE"], rf_results["RMSE"],
+                     sqrt(mean((holdoutDataPh - mean(trainData$ph))^2))),
+  Holdout_R2     = c(cubist_results["Rsquared"], rf_results["Rsquared"], NA),
+  Holdout_MAE    = c(cubist_results["MAE"], rf_results["MAE"], NA)
+)
+
+knitr::kable(holdout_summary, digits = 3)
+```
+
+When compared with the original cross validation RMSE, the holdout RMSE improves slightly for both models. Additionally, both models perform notably better on the hold-out data than a baseline of predicting the mean. The models both explain more than 70% of the variation on the hold-out data based on their R^2 scores, and the typical size of an error in pH units is equivalent to the hold-out mean absolute error (MAE), for both models this is approximately 0.064.
+
+When the predicted values vs actual values are plotted, they look like this:
+```{r, message = FALSE, warning = FALSE}
+pred_df <- tibble(actual = holdoutDataPh, predicted = cubist_predict)
+lims <- range(c(pred_df$actual, pred_df$predicted))
+
+ggplot(pred_df, aes(actual, predicted)) +
+  geom_abline(slope = 1, intercept = 0, color = "grey40",
+              linetype = "dashed", linewidth = 0.7) +
+  geom_point(alpha = 0.45, size = 1.6, color = "#3B7EA1") +
+  geom_smooth(method = "lm", se = FALSE, color = "#C0392B", linewidth = 0.9) +
+  annotate("label", x = lims[1], y = lims[2], hjust = 0, vjust = 1,
+           label = sprintf("RMSE = %.3f\nR² = %.2f\nMAE = %.3f",
+                           cubist_results["RMSE"],
+                           cubist_results["Rsquared"],
+                           cubist_results["MAE"]),
+           size = 3.5, label.size = 0, fill = "white", alpha = 0.85) +
+  coord_equal(xlim = lims, ylim = lims) +
+  labs(
+    title = "Cubist: Predicted vs. Actual pH",
+    subtitle = "Holdout data | Dashed line: perfect prediction | Red line: fitted trend",
+    x = "Actual pH",
+    y = "Predicted pH"
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    plot.subtitle = element_text(color = "grey40"),
+    panel.grid.minor = element_blank()
+  )
+```
+Predictions follow the perfect-prediction line closely for typical pH values, but the fitted trend is flatter, meaning unusually high pH is under-predicted and unusually low pH is over-predicted. This will create compression at the extremes of the pH prediction.
+
+
+Code that shows the spread of the RMSE across the ten folds of the cross validated Cubist model and the training time in seconds.
+```{r}
+cv_results$values |> 
+  select(contains("RMSE")) |> 
+  summarise(across(everything(), sd)) |> 
+  select(contains("Cubist"), contains("Random Forest"))
+
+# Training time in seconds
+c(Cubist = fit_cubist$times$everything["elapsed"],
+  RF     = fit_rf$times$everything["elapsed"])
+```
+The spread for both is very low showing consistent results during cross validation.
+
+## Final Model Selection: Summary of cross validation, held-out validation, and initial model fit results
+
+Cubist and random forest had the lowest cross-validated RMSE values (0.0965 and 0.0998), and the difference between them was not statistically significant (Bonferroni-adjusted p = 1.00). Both outperformed all other models by a significant margin, and both performed similarly on the held-out validation data (RMSE 0.091 and 0.088). 
+
+Cubist was selected as the final model because:
+
+- it had the lowest RMSE on the cross-validated data
+- the RMSE on the held-out data was closer to its RMSE for cross-validation, indicating more consistent performance
+- the RMSE varied less across folds, indicating more consistent performance
+- the run time was about 1/4 that of random forest, potentially saving time in production and making regular retraining practical
+- the rule based structure is highly interpretable
+
+Random forest remains a strong alternative and could serve as a comparison model in future monitoring.
+
+## Final Model and Predictions
+
+Refitting the final model, Cubist, on the full data set to prepare for predicting pH values on the dataset with fully missing pH (referred to here as "eval").
+
+```{r}
+final_data <- bind_rows(trainData, holdoutData)
+
+if (!refit_models && file.exists("models/fit_final.rds")) {
+  fit_final <- readRDS("models/fit_final.rds")
+} else {
+  set.seed(1234)
+  fit_final <- train(
+    ph ~ ., data = final_data,
+    method = "cubist",
+    preProcess = pls_ridge_knn_svm_cubist_preprocess,
+    trControl = trainControl(method = "none"),
+    tuneGrid = fit_cubist$bestTune,
+    na.action = na.pass
+  )
+  saveRDS(fit_final, "models/fit_final.rds")
+}
+
+fit_final
+```
+A check that all pH values are empty on the final evaluation set.
+
+```{r}
+colSums(is.na(eval)) |> sort(decreasing = TRUE) |> head(10)
+```
+Predict the missing pH values
+
+```{r}
+eval_pred <- predict(fit_final,
+                     newdata = eval |> select(-ph),
+                     na.action = na.pass)
+```
+
+Check the predictions.
+
+```{r}
+length(eval_pred) == nrow(eval)   # TRUE: one prediction per row
+sum(is.na(eval_pred))             # 0: no missing predictions
+summary(eval_pred)                # compare with summary(final_data$ph)
+summary(final_data$ph)
+```
+A visual check of the predictions vs the actual value confirms that predictions are centered at the same mean, but with a slightly narrower range, consistent with the compression at the extremes noted above.
+
+```{r}
+dens_df <- bind_rows(
+  tibble(ph = final_data$ph, source = "Actual (labeled data)"),
+  tibble(ph = eval_pred,     source = "Predicted (evaluation data)")
+)
+
+dens_means <- dens_df |> group_by(source) |> summarise(mean_ph = mean(ph))
+
+ggplot(dens_df, aes(ph, fill = source, color = source)) +
+  geom_density(alpha = 0.3, linewidth = 0.8) +
+  geom_vline(data = dens_means, aes(xintercept = mean_ph, color = source),
+             linetype = "dashed", linewidth = 0.7, show.legend = FALSE) +
+  scale_fill_manual(values = c("Actual (labeled data)" = "#3B7EA1",
+                               "Predicted (evaluation data)" = "#C0392B")) +
+  scale_color_manual(values = c("Actual (labeled data)" = "#3B7EA1",
+                                "Predicted (evaluation data)" = "#C0392B")) +
+  labs(
+    title = "Distribution of Actual vs. Predicted pH",
+    subtitle = sprintf("Dashed lines: means (actual = %.2f, predicted = %.2f) | Each curve's area sums to 1",
+                       dens_means$mean_ph[1], dens_means$mean_ph[2]),
+    x = "pH", y = "Density", fill = NULL, color = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    plot.subtitle = element_text(color = "grey40"),
+    panel.grid.minor = element_blank(),
+    legend.position = "top"
+  )
+```
+
+
+
+### Partial dependence
+
+In order to understand how the most important features affect pH, partial dependency plots are built below for the top five most important features for the Cubist model, excluding engineered features.
+
+```{r, message = FALSE, warning = FALSE}
+library(pdp)
+
+pdp_data <- final_data |> select(-ph) |> drop_na()
+
+pdp_vars <- c("mnf_flow", "balling_lvl", "alch_rel", "balling", "density")
+
+if (!refit_models && file.exists("models/pdp_results.rds")) {
+  pdp_results <- readRDS("models/pdp_results.rds")
+} else {
+  pdp_results <- map_dfr(pdp_vars, \(v) {
+    partial(fit_final, pred.var = v, train = pdp_data, grid.resolution = 20) |> 
+      rename(value = all_of(v)) |> 
+      mutate(feature = v)
+  })
+  saveRDS(pdp_results, "models/pdp_results.rds")
+}
+
+ggplot(pdp_results, aes(value, yhat)) +
+  geom_line(color = "#C0392B", linewidth = 1) +
+  geom_rug(data = pdp_data |> 
+             select(all_of(pdp_vars)) |> 
+             pivot_longer(everything(), names_to = "feature", values_to = "value"),
+           aes(x = value), inherit.aes = FALSE, alpha = 0.05, color = "#3B7EA1") +
+  facet_wrap(~ feature, scales = "free_x", ncol = 3) +
+  labs(
+    title = "How the Top Factors Affect Predicted pH",
+    subtitle = "Partial dependence from the final Cubist model | Ticks along the bottom show where the data lies",
+    x = "Feature value", y = "Predicted pH (averaged)"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    plot.title = element_text(face = "bold"),
+    plot.subtitle = element_text(color = "grey40"),
+    strip.text = element_text(face = "bold"),
+    strip.background = element_rect(fill = "grey93", color = NA),
+    panel.grid.minor = element_blank()
+  )
+```
+Each of the five top features by importance are plotted against the predicted pH. Each plot shows the relationship between the feature and pH. 
+
+To summarize each:
+
+- alch_rel: as alch_rel increases, so does pH
+- balling: as balling increases, so does pH
+- balling_lvl: as balling_lvl increases, so does pH
+- density: as density increases, ph decreases
+- mnf_flow: as mnf_flow increases, pH decreases
+
+Since balling and density are highly correlated, their partial dependence should be interpreted cautiously.
+
+### Write predictions to the excel file
+
+Pull the original column names from the excel file.
+
+```{r}
+original_names <- names(read_excel("data624_project2_testdata.xlsx"))
+```
+
+Remove engineered features and round the pH values. Rename the names to match the original excel file names. Retain "unknown" for missing values in the Brand Code.
+
+```{r}
+eval_out <- eval |> 
+  select(-pressure_vacuum_squared, -usage_cont_threshold) |>
+  mutate(ph = round(eval_pred, 3))
+
+names(eval_out) <- original_names
+```
+
+Create a model summary sheet
+
+```{r}
+model_info <- tibble(
+  Item  = c("Model", "Training rows", "Cross-validated RMSE",
+            "Holdout RMSE", "Holdout R-squared", "Prediction date"),
+  Value = c("Cubist (rule-based regression)",
+            nrow(final_data),
+            round(min(fit_cubist$results$RMSE), 3),
+            round(cubist_results["RMSE"], 3),
+            round(cubist_results["Rsquared"], 3),
+            as.character(Sys.Date()))
+)
+```
+
+Write the predictions and model summary sheet to Excel
+
+```{r}
+write_xlsx(
+  list(Predictions = eval_out, "Model Summary" = model_info),
+  "ABC_Beverage_pH_Predictions.xlsx"
+)
+```
+
+## Conclusions and Limitations
+
+The analysis above inspects the manufacturing process in order to understand which features are the most important in relation to pH. The analysis determined that mnf_flow, balling, balling_lvl, alch_rel, and density are the top 5 most important non-engineered features associated with pH. These top features should be monitored over time.
+
+After testing ten potential predictive models it was determined that a Cubist model predicted pH with the lowest root mean square error though not significantly better than random forest. This model will be used to predict pH based on features in the manufacturing process. This model should be retrained periodically to ensure it remains as accurate as possible, and this analysis process should be repeated at some interval to ensure that this model and the top features remain consistent.
+
+This analysis was based upon several assumptions and limitations, including: inferred column meanings, observational data, imputation of missing values, and predictions compressed at the extremes. 
+
+Recommendations are to retrain the model periodically, monitor the top features over time, and repeat this analysis periodically to ensure the best predictive model is continuing to be used.
+
+```{r}
+sessionInfo()
 ```
 
